@@ -434,5 +434,120 @@ export function createStudioRouter(): Router {
     }
   });
 
+  // List custom SuperPowers persisted in PostgreSQL (stored as kind='superpower_def')
+  router.get('/studio/superpowers', requireNexusAuth, async (req: NexusAuthedRequest, res: Response) => {
+    try {
+      const rows = await db
+        .select()
+        .from(nexusStudioEvolutions)
+        .where(
+          and(
+            eq(nexusStudioEvolutions.userId, req.nexusUser!.dbId),
+            eq(nexusStudioEvolutions.kind, 'superpower_def')
+          )
+        )
+        .orderBy(desc(nexusStudioEvolutions.createdAt))
+        .limit(60);
+      const superPowers = rows
+        .filter((r) => !r.reverted && r.afterState && typeof r.afterState === 'object')
+        .map((r) => r.afterState);
+      res.json({ superPowers });
+    } catch (err) {
+      console.error('Studio list superpowers failed:', err);
+      res.status(500).json({ error: 'Nepodařilo se načíst SuperPowers z PostgreSQL.' });
+    }
+  });
+
+  // Save/upsert a custom SuperPower definition
+  const superPowerSchema = z.object({
+    id: z.string().trim().min(2).max(80).regex(/^[a-zA-Z0-9_-]+$/),
+    title: z.string().trim().min(2).max(120),
+    category: z.enum(['neural-gpu', 'mcp-gateway', 'quantum-agent', 'vision-cgi', 'bifrost-sec', 'media-codec']),
+    description: z.string().trim().max(500).default(''),
+    codeTemplate: z.string().min(1).max(20_000),
+    parameters: z
+      .array(
+        z.object({
+          name: z.string().trim().min(1).max(60),
+          type: z.string().trim().min(1).max(40),
+          default: z.string().max(200),
+          description: z.string().max(200),
+        })
+      )
+      .max(12)
+      .default([]),
+    enabled: z.boolean().default(true),
+    author: z.string().trim().max(80).default('User'),
+    createdAt: z.string().max(60).default(() => new Date().toISOString()),
+    sha256: z.string().max(128).optional(),
+  });
+
+  router.post('/studio/superpowers', requireNexusAuth, async (req: NexusAuthedRequest, res: Response) => {
+    const parsed = superPowerSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: 'Neplatná definice SuperPower.' });
+      return;
+    }
+    try {
+      const sp = parsed.data;
+      const rowId = `sp_row_${req.nexusUser!.dbId}_${sp.id}`;
+      const [inserted] = await db
+        .insert(nexusStudioEvolutions)
+        .values({
+          id: rowId,
+          userId: req.nexusUser!.dbId,
+          kind: 'superpower_def',
+          targetId: sp.id,
+          title: sp.title,
+          summary: sp.description,
+          rlScoreBefore: 0,
+          rlScoreAfter: 100,
+          validationPassed: true,
+          reverted: false,
+          beforeState: {},
+          afterState: sp as unknown as Record<string, unknown>,
+        })
+        .onConflictDoUpdate({
+          target: nexusStudioEvolutions.id,
+          set: {
+            title: sp.title,
+            summary: sp.description,
+            reverted: false,
+            afterState: sp as unknown as Record<string, unknown>,
+          },
+        })
+        .returning();
+      res.status(201).json({ ok: true, superPower: inserted?.afterState ?? sp });
+    } catch (err) {
+      console.error('Studio save superpower failed:', err);
+      res.status(500).json({ error: 'Nepodařilo se uložit SuperPower do PostgreSQL.' });
+    }
+  });
+
+  // Delete a custom SuperPower
+  router.delete('/studio/superpowers/:id', requireNexusAuth, async (req: NexusAuthedRequest, res: Response) => {
+    const spId = String(req.params.id || '').trim();
+    if (!/^[a-zA-Z0-9_-]+$/.test(spId)) {
+      res.status(400).json({ error: 'Neplatné ID SuperPower.' });
+      return;
+    }
+    try {
+      const rowId = `sp_row_${req.nexusUser!.dbId}_${spId}`;
+      await db
+        .delete(nexusStudioEvolutions)
+        .where(
+          and(
+            eq(nexusStudioEvolutions.id, rowId),
+            eq(nexusStudioEvolutions.userId, req.nexusUser!.dbId),
+            eq(nexusStudioEvolutions.kind, 'superpower_def')
+          )
+        );
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Studio delete superpower failed:', err);
+      res.status(500).json({ error: 'Nepodařilo se smazat SuperPower.' });
+    }
+  });
+
   return router;
 }

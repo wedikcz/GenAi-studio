@@ -1,11 +1,13 @@
 import {
   Activity,
   Command,
+  Compass,
   Cpu,
   Download,
   FileCode2,
   Film,
   FolderGit2,
+  HelpCircle,
   Image as ImageIcon,
   LayoutGrid,
   Menu,
@@ -14,6 +16,7 @@ import {
   Plus,
   Rocket,
   Search,
+  Settings2,
   ShieldCheck,
   Sparkles,
   X,
@@ -31,7 +34,22 @@ import { BrainView } from './components/BrainView';
 import { DeployView } from './components/DeployView';
 import { FileExplorerView } from './components/FileExplorerView';
 import { OverviewView } from './components/OverviewView';
+import { TourGuideOverlay } from './components/TourGuideOverlay';
+import { TourSettingsModal, type TourSettingsTab } from './components/TourSettingsModal';
 import { ALL_PROJECT_FILES, PROJECT_ROOT_NAME } from './data/projectManifest';
+import {
+  computeTourProgress,
+  getDefaultStepForTab,
+  getStepsForTrack,
+  loadTourState,
+  resetTourState,
+  saveTourState,
+  TOUR_RELEASE_VERSION,
+  type TourPersistedState,
+  type TourPreferences,
+  type TourTabId,
+  type TourTrackId,
+} from './data/tourGuideData';
 import type { ProjectFile } from './data/types';
 import {
   getNexusAuthState,
@@ -51,6 +69,7 @@ const OVERRIDES_STORAGE_KEY = 'autonomous-ship-file-overrides-v1';
 const CUSTOM_FILES_STORAGE_KEY = 'autonomous-ship-custom-files-v1';
 const AI_HISTORY_STORAGE_KEY = 'autonomous-ship-ai-history-v1';
 const STUDIO_RUNS_KEY = 'nexus-v10-studio-runs-v1';
+const SIDEBAR_OPEN_KEY = 'nexus-v10-sidebar-open-v1';
 
 const WORKBENCH_NAV_ITEMS: Array<{
   id: ActiveTab;
@@ -70,7 +89,14 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('ai');
   const [selectedFilePath, setSelectedFilePath] = useState<string>('docker-compose.yml');
   const [aiContextPath, setAiContextPath] = useState<string>('');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    try {
+      const saved = window.localStorage.getItem(SIDEBAR_OPEN_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
   const [commandQuery, setCommandQuery] = useState('');
@@ -84,6 +110,14 @@ export default function App() {
   const [selectedRunSignal, setSelectedRunSignal] = useState<{ id: string | null; nonce: number } | null>(null);
   const [studioWorkflows, setStudioWorkflows] = useState<WorkflowGraphDef[]>(BUILTIN_WORKFLOWS);
   const saveTimersRef = useRef<Record<string, number>>({});
+  const autoLaunchCheckedRef = useRef(false);
+
+  const [tourState, setTourState] = useState<TourPersistedState>(() => loadTourState());
+  const [tourOpen, setTourOpen] = useState(false);
+  const [tourTrackId, setTourTrackId] = useState<TourTrackId>(() => loadTourState().activeTrackId);
+  const [tourStepIndex, setTourStepIndex] = useState(0);
+  const [tourSettingsOpen, setTourSettingsOpen] = useState(false);
+  const [tourSettingsTab, setTourSettingsTab] = useState<TourSettingsTab>('tracks');
 
   const [studioRuns, setStudioRuns] = useState<StudioRunSummary[]>(() => {
     try {
@@ -161,10 +195,41 @@ export default function App() {
   }, [aiMessages]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(SIDEBAR_OPEN_KEY, sidebarOpen ? '1' : '0');
+    } catch {
+      // Storage disabled
+    }
+  }, [sidebarOpen]);
+
+  useEffect(() => {
+    saveTourState(tourState);
+  }, [tourState]);
+
+  useEffect(() => {
+    if (autoLaunchCheckedRef.current) return;
+    autoLaunchCheckedRef.current = true;
+    if (!tourState.hasSeenInitialTour && tourState.preferences.autoLaunchFirstVisit) {
+      setTourTrackId('all');
+      setTourStepIndex(0);
+      setTourOpen(true);
+    } else if (
+      tourState.seenReleaseVersion !== TOUR_RELEASE_VERSION &&
+      tourState.preferences.autoShowWhatsNew
+    ) {
+      setTourSettingsTab('news');
+      setTourSettingsOpen(true);
+    }
+  }, [tourState]);
+
+  useEffect(() => {
     const onKeyDown = (ev: KeyboardEvent) => {
       if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'k') {
         ev.preventDefault();
         setCommandOpen((prev) => !prev);
+      } else if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'b') {
+        ev.preventDefault();
+        setSidebarOpen((prev) => !prev);
       } else if (ev.key === 'Escape' && commandOpen) {
         setCommandOpen(false);
       }
@@ -531,6 +596,104 @@ export default function App() {
     window.scrollTo(0, 0);
   };
 
+  const handleTourNavigateTab = useCallback((tab: TourTabId) => {
+    setActiveTab(tab);
+    setMobileMenuOpen(false);
+  }, []);
+
+  const startTour = useCallback((trackId: TourTrackId, stepId?: string) => {
+    const steps = getStepsForTrack(trackId);
+    const idx = stepId ? Math.max(0, steps.findIndex((s) => s.id === stepId)) : 0;
+    setTourTrackId(trackId);
+    setTourStepIndex(idx);
+    setTourSettingsOpen(false);
+    setCommandOpen(false);
+    setMobileMenuOpen(false);
+    setTourOpen(true);
+    setTourState((prev) => ({
+      ...prev,
+      activeTrackId: trackId,
+      lastOpenedAt: new Date().toISOString(),
+    }));
+  }, []);
+
+  const handleChangeTourTrack = useCallback((trackId: TourTrackId) => {
+    setTourTrackId(trackId);
+    setTourStepIndex(0);
+    setTourState((prev) => ({
+      ...prev,
+      activeTrackId: trackId,
+    }));
+  }, []);
+
+  const handleToggleTourStep = useCallback((stepId: string, done: boolean) => {
+    setTourState((prev) => {
+      const nextSet = new Set(prev.completedStepIds);
+      if (done) nextSet.add(stepId);
+      else nextSet.delete(stepId);
+      return {
+        ...prev,
+        completedStepIds: Array.from(nextSet),
+      };
+    });
+  }, []);
+
+  const handleFinishTour = useCallback(() => {
+    setTourOpen(false);
+    setTourState((prev) => ({
+      ...prev,
+      hasSeenInitialTour: true,
+      seenReleaseVersion: TOUR_RELEASE_VERSION,
+      lastOpenedAt: new Date().toISOString(),
+    }));
+    showTransientBanner(`Průvodce dokončen (${TOUR_RELEASE_VERSION}). Kdykoli ho znovu spustíte z lišty nebo Nastavení.`);
+  }, []);
+
+  const handleCloseTour = useCallback(() => {
+    setTourOpen(false);
+    setTourState((prev) => ({
+      ...prev,
+      hasSeenInitialTour: true,
+      lastOpenedAt: new Date().toISOString(),
+    }));
+  }, []);
+
+  const handleUpdateTourPreferences = useCallback((patch: Partial<TourPreferences>) => {
+    setTourState((prev) => ({
+      ...prev,
+      preferences: {
+        ...prev.preferences,
+        ...patch,
+      },
+    }));
+  }, []);
+
+  const handleMarkNewsRead = useCallback(() => {
+    setTourState((prev) => ({
+      ...prev,
+      hasSeenInitialTour: true,
+      seenReleaseVersion: TOUR_RELEASE_VERSION,
+    }));
+  }, []);
+
+  const handleResetTour = useCallback(() => {
+    const fresh = resetTourState();
+    setTourState(fresh);
+    setTourTrackId('all');
+    setTourStepIndex(0);
+    setTourSettingsOpen(false);
+    setTourOpen(true);
+    showTransientBanner('Průvodce, splněné kroky a novinky byly resetovány.');
+  }, []);
+
+  const hasUnreadNews = tourState.seenReleaseVersion !== TOUR_RELEASE_VERSION;
+  const activeTourSteps = useMemo(() => getStepsForTrack(tourTrackId), [tourTrackId]);
+  const tourProgress = useMemo(
+    () => computeTourProgress(tourState.completedStepIds, 'all'),
+    [tourState.completedStepIds]
+  );
+  const contextualStep = useMemo(() => getDefaultStepForTab(activeTab), [activeTab]);
+
   const activeNavMeta = WORKBENCH_NAV_ITEMS.find((item) => item.id === activeTab) ?? WORKBENCH_NAV_ITEMS[0];
 
   const renderSidebarInner = (isMobileDrawer: boolean) => (
@@ -668,34 +831,127 @@ export default function App() {
         </div>
       </div>
 
-      {/* Quiet Workspace Status Footer */}
-      <div className="px-3.5 py-2.5 border-t border-slate-200 text-[11px] text-slate-500 flex items-center justify-between gap-2 shrink-0">
-        <span className="inline-flex items-center gap-1.5 truncate">
-          <Activity className="w-3 h-3 text-slate-400 shrink-0" />
-          <span className="truncate">
-            {dbSyncStatus === 'synced'
-              ? 'PostgreSQL OK'
-              : dbSyncStatus === 'syncing'
-              ? 'Ukládám…'
-              : dbSyncStatus === 'error'
-              ? 'Chyba synchronizace'
-              : 'Lokální režim'}
+      {/* Quiet Workspace Status + Tour Footer */}
+      <div className="border-t border-slate-200 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            setTourSettingsTab(hasUnreadNews ? 'news' : 'tracks');
+            setTourSettingsOpen(true);
+            setMobileMenuOpen(false);
+          }}
+          className="w-full px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] font-medium text-slate-700 hover:bg-indigo-50/70 hover:text-indigo-800 transition-colors border-b border-slate-100"
+        >
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Compass className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+            <span className="truncate">Průvodce &amp; Novinky</span>
+            {hasUnreadNews && (
+              <span
+                aria-label="Nové aktualizace"
+                className="w-1.5 h-1.5 rounded-full bg-indigo-600 shrink-0"
+              />
+            )}
           </span>
-        </span>
-        <span className="font-mono text-slate-600 shrink-0">{allFiles.length} soub.</span>
+          <span className="font-mono text-[10px] text-slate-500 shrink-0">
+            {tourProgress.percent}%
+          </span>
+        </button>
+        <div className="px-3.5 py-2 text-[11px] text-slate-500 flex items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 truncate">
+            <Activity className="w-3 h-3 text-slate-400 shrink-0" />
+            <span className="truncate">
+              {dbSyncStatus === 'synced'
+                ? 'PostgreSQL OK'
+                : dbSyncStatus === 'syncing'
+                ? 'Ukládám…'
+                : dbSyncStatus === 'error'
+                ? 'Chyba synchronizace'
+                : 'Lokální režim'}
+            </span>
+          </span>
+          <span className="font-mono text-slate-600 shrink-0">{allFiles.length} soub.</span>
+        </div>
       </div>
     </div>
   );
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900">
-      {/* Desktop Collapsible Sidebar */}
-      {sidebarOpen && (
+      {/* Desktop Collapsible Sidebar / Slim Icon Rail */}
+      {sidebarOpen ? (
         <aside
           aria-label="Boční panel"
           className="hidden lg:block w-64 shrink-0 border-r border-slate-200 bg-white sticky top-0 h-screen"
         >
           {renderSidebarInner(false)}
+        </aside>
+      ) : (
+        <aside
+          aria-label="Kompaktní navigace"
+          className="hidden lg:flex flex-col items-center w-14 shrink-0 border-r border-slate-200 bg-white sticky top-0 h-screen py-2.5 gap-2"
+        >
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            title="Rozbalit boční panel (⌘B)"
+            aria-label="Rozbalit boční panel"
+            className="p-2 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-lg"
+          >
+            <PanelLeftOpen className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleNewTask}
+            title="Nový úkol"
+            aria-label="Nový úkol"
+            className="p-2 text-white bg-slate-900 hover:bg-slate-800 rounded-lg"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+          <div className="w-7 h-px bg-slate-200 my-0.5" />
+          <nav aria-label="Rychlá navigace" className="flex flex-col items-center gap-1 flex-1">
+            {WORKBENCH_NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => selectTab(item.id)}
+                  title={item.label}
+                  aria-label={item.label}
+                  className={`p-2 rounded-lg transition-colors ${
+                    isActive
+                      ? 'bg-blue-50 text-blue-700'
+                      : 'text-slate-500 hover:text-slate-900 hover:bg-slate-100'
+                  }`}
+                >
+                  <Icon className="w-4 h-4" />
+                </button>
+              );
+            })}
+          </nav>
+          <button
+            type="button"
+            onClick={() => startTour(tourTrackId)}
+            title="Interaktivní průvodce"
+            aria-label="Otevřít interaktivního průvodce"
+            className="relative p-2 text-indigo-600 hover:text-indigo-800 hover:bg-indigo-50 rounded-lg"
+          >
+            <HelpCircle className="w-4 h-4" />
+            {hasUnreadNews && (
+              <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-indigo-600" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandOpen(true)}
+            title="Hledat a příkazy (⌘K)"
+            aria-label="Hledat a příkazy"
+            className="p-2 text-slate-500 hover:text-slate-900 hover:bg-slate-100 rounded-lg"
+          >
+            <Search className="w-4 h-4" />
+          </button>
         </aside>
       )}
 
@@ -720,9 +976,10 @@ export default function App() {
         {/* Compact Manus Top Bar */}
         <header className="sticky top-0 z-30 h-12 bg-white/95 backdrop-blur border-b border-slate-200 px-3 sm:px-5 flex items-center justify-between gap-3">
           {/* Left: Sidebar Toggle + Concise Breadcrumb */}
-          <div className="flex items-center gap-2 min-w-0">
+          <div data-tour="header-brand" className="flex items-center gap-2 min-w-0">
             <button
               type="button"
+              data-tour="sidebar-toggle"
               onClick={() => setSidebarOpen((v) => !v)}
               aria-label={sidebarOpen ? 'Skrýt boční panel' : 'Zobrazit boční panel'}
               className="hidden lg:inline-flex p-1.5 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md transition-colors shrink-0"
@@ -765,10 +1022,39 @@ export default function App() {
             )}
           </div>
 
-          {/* Right: Command Palette + Quick Action + Primary Download CTA */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Right: Tour + Settings + Command Palette + Quick Action + Primary Download CTA */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
+              onClick={() => startTour(tourTrackId)}
+              aria-label="Otevřít interaktivního průvodce"
+              title="Interaktivní průvodce a zaškolení"
+              className="relative inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 bg-indigo-50 hover:bg-indigo-100 rounded-md transition-colors whitespace-nowrap shrink-0"
+            >
+              <Compass className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Průvodce</span>
+              {hasUnreadNews && (
+                <span
+                  aria-label="Novinky v průvodci"
+                  className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-indigo-600 ring-2 ring-white"
+                />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTourSettingsTab('settings');
+                setTourSettingsOpen(true);
+              }}
+              aria-label="Nastavení průvodce a novinky"
+              title="Nastavení průvodce a přehled novinek"
+              className="inline-flex p-1.5 text-slate-600 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors shrink-0"
+            >
+              <Settings2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-tour="command-palette-btn"
               onClick={() => setCommandOpen(true)}
               aria-label="Otevřít pomocníky Cmd+K"
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:text-slate-900 bg-slate-100 hover:bg-slate-200 rounded-md transition-colors whitespace-nowrap shrink-0"
@@ -789,6 +1075,7 @@ export default function App() {
             )}
             <button
               type="button"
+              data-tour="download-zip-btn"
               onClick={handleDownloadZip}
               disabled={isDownloading}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:bg-blue-400 rounded-md transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 focus-visible:ring-offset-1"
@@ -807,7 +1094,48 @@ export default function App() {
         )}
 
         {/* Main Workspace */}
-        <main className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-5 py-4">
+        <main data-tour="main-workspace" className="flex-1 w-full max-w-[1600px] mx-auto px-3 sm:px-5 py-4">
+          {tourState.preferences.showContextualHelpBar && (
+            <div className="mb-3 px-3 py-2 rounded-lg border border-indigo-100 bg-indigo-50/60 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 min-w-0">
+                <Compass className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                <span className="font-semibold text-indigo-950 truncate">{contextualStep.title}</span>
+                <span className="hidden lg:inline text-slate-600 truncate max-w-[460px]">
+                  — {contextualStep.whatItIs}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => startTour('all', contextualStep.id)}
+                  className="px-2 py-1 rounded bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 font-semibold transition-colors"
+                >
+                  Učit se víc
+                </button>
+                {hasUnreadNews && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTourSettingsTab('news');
+                      setTourSettingsOpen(true);
+                    }}
+                    className="px-2 py-1 rounded bg-indigo-600 text-white hover:bg-indigo-700 font-semibold transition-colors"
+                  >
+                    Novinky
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => handleUpdateTourPreferences({ showContextualHelpBar: false })}
+                  title="Skrýt kontextovou nápovědu (lze znovu zapnout v Nastavení)"
+                  aria-label="Skrýt kontextovou nápovědu"
+                  className="p-1 text-slate-400 hover:text-slate-700 rounded"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          )}
           {activeTab === 'overview' && (
             <OverviewView
               stats={stats}
@@ -875,6 +1203,12 @@ export default function App() {
 
           {activeTab === 'auth' && (
             <AuthLabView
+              files={allFiles}
+              overrides={overrides}
+              onApplyOverride={(path, content) => {
+                handleUpdateFile(path, content);
+                showTransientBanner(`Bezpečnostní oprava aplikována do ${path}.`);
+              }}
               onOpenFile={(p) => handleOpenExplorer(p)}
               onAuthChange={handleAuthChange}
             />
@@ -967,10 +1301,53 @@ export default function App() {
             </div>
 
             <div className="max-h-[58vh] overflow-y-auto p-2.5 space-y-3">
-              {/* Quick Media & Zip Actions */}
+              {/* Tour Guide & What's New Actions */}
               <div>
                 <div className="px-2 mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  Vizuály, Video &amp; Export
+                  Průvodce &amp; Zaškolení ({tourProgress.completed}/{tourProgress.total})
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => startTour('all')}
+                    className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-indigo-50 text-xs text-slate-800 border border-indigo-100 bg-indigo-50/40"
+                  >
+                    <Compass className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                    <span className="truncate font-medium">Spustit průvodce</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTourSettingsTab('news');
+                      setTourSettingsOpen(true);
+                      setCommandOpen(false);
+                    }}
+                    className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-indigo-50 text-xs text-slate-800 border border-slate-100"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                    <span className="truncate font-medium">
+                      Novinky{hasUnreadNews ? ' •' : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTourSettingsTab('settings');
+                      setTourSettingsOpen(true);
+                      setCommandOpen(false);
+                    }}
+                    className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-slate-100 text-xs text-slate-800 border border-slate-100"
+                  >
+                    <Settings2 className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                    <span className="truncate font-medium">Nastavení &amp; reset</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* Quick Media, 3D & Security Actions */}
+              <div>
+                <div className="px-2 mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                  Vizuály, 3D, Video &amp; Audit
                 </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   <button
@@ -990,7 +1367,26 @@ export default function App() {
                     className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 text-xs text-slate-800 border border-slate-100"
                   >
                     <ImageIcon className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span className="truncate font-medium">AI Generátor obrázků (PNG/WebP/SVG)</span>
+                    <span className="truncate font-medium">AI Generátor obrázků</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingTask({
+                        id: `cmd_3d_${Date.now()}`,
+                        prompt: 'Autonomous Ship v10 3D Vision Scene',
+                        workflowId: 'wf_video_factory',
+                        rlIterations: 2,
+                        targetComputerTab: 'video',
+                        mediaSubTab: '3d',
+                      });
+                      setActiveTab('ai');
+                      setCommandOpen(false);
+                    }}
+                    className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 text-xs text-slate-800 border border-slate-100"
+                  >
+                    <Sparkles className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                    <span className="truncate font-medium">3D Vision Studio (GLB &amp; Shaders)</span>
                   </button>
                   <button
                     type="button"
@@ -1009,30 +1405,98 @@ export default function App() {
                     className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 text-xs text-slate-800 border border-slate-100"
                   >
                     <Film className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span className="truncate font-medium">Video Factory (WebM/MP4/SRT/ZIP)</span>
+                    <span className="truncate font-medium">Video Factory (MP4/AAC/SRT)</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => {
-                      setPendingTask({
-                        id: `cmd_asm_${Date.now()}`,
-                        prompt: 'All-Visions Assembler & Smart Reprogrammer (RL s rollbackem)',
-                        workflowId: 'wf_self_improve_assemble',
-                        rlIterations: 3,
-                        targetComputerTab: 'assembler',
-                      });
-                      setActiveTab('ai');
+                      selectTab('auth');
                       setCommandOpen(false);
                     }}
-                    className="sm:col-span-2 flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-blue-50 text-xs text-slate-800 border border-slate-100"
+                    className="flex items-center gap-2 text-left px-2.5 py-2 rounded-lg hover:bg-emerald-50 text-xs text-slate-800 border border-slate-100"
                   >
-                    <Sparkles className="w-3.5 h-3.5 text-blue-700 shrink-0" />
-                    <span className="truncate font-medium">
-                      Frontier Multi-Evolution Arena · Smart Reprogrammer &amp; Assembler
-                    </span>
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                    <span className="truncate font-medium">CyberNetworking &amp; Auto-Fix Audit</span>
                   </button>
                 </div>
               </div>
+
+              {/* Project File Search */}
+              {(() => {
+                const q = commandQuery.trim().toLowerCase();
+                const matchedFiles = allFiles
+                  .filter(
+                    (f) =>
+                      !q ||
+                      `${f.path} ${f.description} ${f.category}`.toLowerCase().includes(q)
+                  )
+                  .slice(0, q ? 10 : 5);
+                if (matchedFiles.length === 0) return null;
+                return (
+                  <div>
+                    <div className="px-2 mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Soubory projektu ({matchedFiles.length})
+                    </div>
+                    <div className="space-y-0.5">
+                      {matchedFiles.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={() => {
+                            handleOpenExplorer(f.path);
+                            setCommandOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100"
+                        >
+                          <div className="min-w-0 flex items-center gap-2">
+                            <FileCode2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            <span className="text-[11px] font-mono text-slate-800 truncate">{f.path}</span>
+                          </div>
+                          <span className="text-[10px] text-slate-400 truncate max-w-[180px] hidden sm:inline">
+                            {overrides[f.path] !== undefined ? 'Upraveno' : f.category}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Recent Runs Search */}
+              {(() => {
+                const q = commandQuery.trim().toLowerCase();
+                const matchedRuns = studioRuns
+                  .filter(
+                    (r) =>
+                      !q ||
+                      `${r.prompt} ${r.workflowName}`.toLowerCase().includes(q)
+                  )
+                  .slice(0, 5);
+                if (matchedRuns.length === 0) return null;
+                return (
+                  <div>
+                    <div className="px-2 mb-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                      Nedávné běhy GenAI Studia
+                    </div>
+                    <div className="space-y-0.5">
+                      {matchedRuns.map((r) => (
+                        <button
+                          key={r.id}
+                          type="button"
+                          onClick={() => {
+                            handleSelectRunFromSidebar(r.id);
+                            setCommandOpen(false);
+                          }}
+                          className="w-full flex items-center justify-between gap-2 text-left px-2.5 py-1.5 rounded-lg hover:bg-slate-100"
+                        >
+                          <span className="text-[11px] text-slate-800 truncate">{r.prompt || r.workflowName}</span>
+                          <span className="text-[10px] font-mono text-blue-700 shrink-0">{r.rlScoreFinal}/100</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Slash Helpers */}
               <div>
@@ -1103,6 +1567,41 @@ export default function App() {
           </div>
         </div>
       )}
+
+      <TourGuideOverlay
+        open={tourOpen}
+        steps={activeTourSteps}
+        stepIndex={tourStepIndex}
+        trackId={tourTrackId}
+        completedStepIds={tourState.completedStepIds}
+        spotlightEnabled={tourState.preferences.spotlightEnabled}
+        onChangeTrack={handleChangeTourTrack}
+        onNavigateTab={handleTourNavigateTab}
+        onStepIndexChange={setTourStepIndex}
+        onToggleStepComplete={handleToggleTourStep}
+        onOpenSettings={(tab) => {
+          setTourOpen(false);
+          setTourSettingsTab(tab);
+          setTourSettingsOpen(true);
+        }}
+        onFinish={handleFinishTour}
+        onClose={handleCloseTour}
+      />
+
+      <TourSettingsModal
+        open={tourSettingsOpen}
+        activeTab={tourSettingsTab}
+        state={tourState}
+        hasUnreadNews={hasUnreadNews}
+        onTabChange={setTourSettingsTab}
+        onStartTrack={startTour}
+        onToggleStepComplete={handleToggleTourStep}
+        onUpdatePreferences={handleUpdateTourPreferences}
+        onMarkNewsRead={handleMarkNewsRead}
+        onResetAll={handleResetTour}
+        onNavigateTab={handleTourNavigateTab}
+        onClose={() => setTourSettingsOpen(false)}
+      />
     </div>
   );
 }

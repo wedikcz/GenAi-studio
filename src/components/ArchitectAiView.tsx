@@ -5,6 +5,7 @@ import {
   Copy,
   Cpu,
   Database,
+  Download,
   FileCode2,
   Film,
   GitBranch,
@@ -88,8 +89,18 @@ import {
 import { LiveComputerPane } from './LiveComputerPane';
 import { OmniStudioPanel } from './OmniStudioPanel';
 import { SuperAgentsPanel } from './SuperAgentsPanel';
+import { UnifiedStudioMenu } from './UnifiedStudioMenu';
 import { type MediaStudioSubTab } from './VisionMediaStudioPanel';
 import { WorkflowGraphPanel } from './WorkflowGraphPanel';
+import {
+  downloadAllOutputsZip,
+  downloadArtifactFile,
+  downloadMessageJson,
+  downloadMessageMarkdown,
+  downloadRunJson,
+  downloadRunMarkdown,
+} from '../utils/studioExports';
+import { loadSavedSuperPowers } from '../utils/superPowerEngine';
 
 export interface ReasoningMessage {
   id: string;
@@ -418,6 +429,8 @@ export function ArchitectAiView({
   const [activeRun, setActiveRun] = useState<StudioRunRecord | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [showUnifiedMenu, setShowUnifiedMenu] = useState(false);
+  const [isExportingBundle, setIsExportingBundle] = useState(false);
   const [groundingLinks, setGroundingLinks] = useState<Array<{ title: string; url: string }>>([]);
   const consumedTaskIdRef = useRef<string | null>(null);
   const consumedRunNonceRef = useRef<number | null>(null);
@@ -2265,7 +2278,80 @@ export function ArchitectAiView({
             className="hidden"
           />
         </label>
+
+        <button
+          type="button"
+          onClick={() => setShowUnifiedMenu((v) => !v)}
+          className={`inline-flex items-center gap-1 px-2.5 py-1 border rounded-lg font-medium transition-colors ${
+            showUnifiedMenu
+              ? 'bg-slate-900 text-white border-slate-900'
+              : 'bg-blue-50 text-blue-700 border-blue-200 hover:bg-blue-100'
+          }`}
+        >
+          <Puzzle className="w-3 h-3" />
+          <span>Univerzální menu</span>
+        </button>
+
+        <button
+          type="button"
+          disabled={isExportingBundle}
+          onClick={() => {
+            setIsExportingBundle(true);
+            void downloadAllOutputsZip({
+              activeRun,
+              messages,
+              runs,
+              superPowers: loadSavedSuperPowers(),
+            })
+              .then((res) =>
+                setStatusNotice(
+                  `Stažen ZIP balíček ${res.filename} (${res.fileCount} souborů + SHA256SUMS.txt).`
+                )
+              )
+              .finally(() => setIsExportingBundle(false));
+          }}
+          className="inline-flex items-center gap-1 px-2.5 py-1 border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 rounded-lg font-medium transition-colors disabled:opacity-50"
+        >
+          <Download className="w-3 h-3" />
+          <span>{isExportingBundle ? 'Balím…' : 'Stáhnout vše (.zip)'}</span>
+        </button>
       </div>
+
+      {showUnifiedMenu && (
+        <UnifiedStudioMenu
+          onClose={() => setShowUnifiedMenu(false)}
+          onInsertPrompt={(text) => setPrompt(text)}
+          onSelectEngineEndpoint={(url, label) => {
+            setEndpointUrl(url);
+            setEngine('endpoint');
+            setStatusNotice(`Přepnuto na konektor: ${label} (${url})`);
+          }}
+          onOpenAgentsStudio={() => setOverlayView('agents')}
+          onOpen3DStudio={() => {
+            setMediaSubTab('3d');
+            setComputerTab('video');
+          }}
+          onOpenVideoStudio={() => {
+            setMediaSubTab('video');
+            setComputerTab('video');
+          }}
+          onDownloadAllZip={() => {
+            setIsExportingBundle(true);
+            void downloadAllOutputsZip({
+              activeRun,
+              messages,
+              runs,
+              superPowers: loadSavedSuperPowers(),
+            })
+              .then((res) =>
+                setStatusNotice(
+                  `Stažen ZIP balíček ${res.filename} (${res.fileCount} souborů + SHA256SUMS.txt).`
+                )
+              )
+              .finally(() => setIsExportingBundle(false));
+          }}
+        />
+      )}
 
       {/* Multimodal Vision Attachments Preview */}
       {mediaAttachments.length > 0 && (
@@ -2419,6 +2505,7 @@ export function ArchitectAiView({
             dbSignedIn={dbSignedIn}
             onSaveAgent={handleSaveAgent}
             onDeleteAgent={handleDeleteAgent}
+            onCreateAsset={onCreatePlugin}
           />
         )}
 
@@ -2724,6 +2811,45 @@ export function ArchitectAiView({
                   </button>
                   <button
                     type="button"
+                    onClick={() => activeRun && downloadRunMarkdown(activeRun)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
+                  >
+                    <Download className="w-3 h-3" />
+                    MD
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => activeRun && downloadRunJson(activeRun)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-slate-700 border border-slate-200 hover:bg-slate-50 rounded-lg"
+                  >
+                    <Download className="w-3 h-3" />
+                    JSON
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isExportingBundle}
+                    onClick={() => {
+                      setIsExportingBundle(true);
+                      void downloadAllOutputsZip({
+                        activeRun,
+                        messages,
+                        runs,
+                        superPowers: loadSavedSuperPowers(),
+                      })
+                        .then((res) =>
+                          setStatusNotice(
+                            `Stažen ZIP balíček ${res.filename} (${res.fileCount} souborů + SHA256SUMS.txt).`
+                          )
+                        )
+                        .finally(() => setIsExportingBundle(false));
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg disabled:opacity-50"
+                  >
+                    <Download className="w-3 h-3" />
+                    Vše (.zip)
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => {
                       setMediaSubTab('image');
                       setComputerTab('video');
@@ -2731,6 +2857,16 @@ export function ArchitectAiView({
                     className="text-blue-700 hover:underline whitespace-nowrap"
                   >
                     AI Obrázek
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMediaSubTab('3d');
+                      setComputerTab('video');
+                    }}
+                    className="text-blue-700 hover:underline whitespace-nowrap"
+                  >
+                    3D Vision
                   </button>
                   <button
                     type="button"
@@ -2750,6 +2886,71 @@ export function ArchitectAiView({
                     Omni Deep Research
                   </button>
                 </div>
+              )}
+
+              {activeRun && activeRun.artifacts.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 text-[10px]">
+                  <span className="font-medium text-slate-500">Artefakty:</span>
+                  {activeRun.artifacts.map((art) => (
+                    <button
+                      key={art.id}
+                      type="button"
+                      onClick={() => downloadArtifactFile(art)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 font-mono bg-slate-100 hover:bg-blue-50 text-slate-800 border border-slate-200 rounded"
+                    >
+                      <Download className="w-2.5 h-2.5 text-blue-700" />
+                      {art.path || art.title || art.id}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {messages.length > 0 && (
+                <details className="pt-2 border-t border-slate-100 text-[11px]">
+                  <summary className="cursor-pointer select-none font-medium text-slate-600 hover:text-slate-900">
+                    Historie zpráv ({messages.length}) — stažení po zprávě (MD / JSON)
+                  </summary>
+                  <div className="mt-2 max-h-48 overflow-y-auto space-y-1.5 pr-1">
+                    {messages.map((msg, idx) => {
+                      const preview = (msg.prompt || msg.answer || msg.error || '(prázdná zpráva)').slice(0, 90);
+                      return (
+                        <div
+                          key={msg.id || `${msg.role}-${idx}`}
+                          className="flex items-center justify-between gap-2 px-2 py-1.5 bg-slate-50 border border-slate-200/80 rounded-lg"
+                        >
+                          <div className="min-w-0 flex-1">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-500 mr-1.5">
+                              {msg.role === 'user' ? 'Uživatel' : 'AI'}
+                            </span>
+                            <span className="text-slate-700 truncate inline-block max-w-[200px] sm:max-w-[260px] align-bottom">
+                              {preview}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => downloadMessageMarkdown(msg)}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-blue-50 hover:text-blue-800 rounded"
+                              title="Stáhnout zprávu jako Markdown"
+                            >
+                              <Download className="w-2.5 h-2.5" />
+                              MD
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => downloadMessageJson(msg)}
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-medium text-slate-700 bg-white border border-slate-200 hover:bg-blue-50 hover:text-blue-800 rounded"
+                              title="Stáhnout zprávu jako JSON"
+                            >
+                              <Download className="w-2.5 h-2.5" />
+                              JSON
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </details>
               )}
 
               {/* 6 Actionable Imperative Follow-up Commands */}

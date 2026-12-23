@@ -1,4 +1,5 @@
 import {
+  Box,
   Download,
   FilePlus2,
   Film,
@@ -21,8 +22,9 @@ import {
 import type { VideoAspectRatio } from '../utils/nexusXEngine';
 import { runVisualQaAndRegenerate } from '../utils/selfImprovementEngine';
 import { VideoFactoryPanel } from './VideoFactoryPanel';
+import { Vision3DStudioPanel } from './Vision3DStudioPanel';
 
-export type MediaStudioSubTab = 'video' | 'image';
+export type MediaStudioSubTab = 'video' | 'image' | '3d';
 
 interface VisionMediaStudioPanelProps {
   dbSignedIn: boolean;
@@ -326,12 +328,24 @@ export function VisionMediaStudioPanel({
             <ImageIcon className="w-3.5 h-3.5 text-blue-700" />
             <span>AI Obrázky (PNG/WebP/SVG)</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setSubTab('3d')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-medium transition-colors whitespace-nowrap ${
+              subTab === '3d' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Box className="w-3.5 h-3.5 text-blue-700" />
+            <span>3D Vision (Three.js)</span>
+          </button>
         </div>
 
         <span className="text-[11px] font-mono text-slate-500">
           {subTab === 'video'
-            ? 'WebM/MP4 · PNG snímky · SRT/VTT · MoviePy 2.x · FFmpeg · ZIP pack'
-            : 'Zero-Key 4K SVG/PNG/WebP Studio + volitelný Gemini Vector'}
+            ? 'WebCodecs H.264 MP4 · WebM → MP4 · SHA-256 · ZIP pack'
+            : subTab === '3d'
+              ? 'Real-time Three.js PBR · Live Vision/Kamera · PNG & H.264 MP4'
+              : 'Zero-Key 4K SVG/PNG/WebP Studio + volitelný Gemini Vector'}
         </span>
       </div>
 
@@ -341,6 +355,16 @@ export function VisionMediaStudioPanel({
           initialTopic={initialTopic}
           embedded={embedded}
           externalSceneImage={bridgeVideoImage}
+          onCreateAsset={onCreateAsset}
+        />
+      ) : subTab === '3d' ? (
+        <Vision3DStudioPanel
+          initialTopic={initialTopic}
+          referenceImageUrl={referenceImageUrl}
+          onSendSnapshotToVideo={(dataUrl, aspect) => {
+            setBridgeVideoImage({ dataUrl, aspect: aspect ?? '16:9', nonce: Date.now() });
+            setSubTab('video');
+          }}
           onCreateAsset={onCreateAsset}
         />
       ) : (

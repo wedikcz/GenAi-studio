@@ -1,12 +1,14 @@
 import { Plus, Save, Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { SUPER_SKILLS, type SuperAgentDef, type SuperSkillId } from '../utils/superAgentEngine';
+import { PolymorphSuperPowerPanel } from './PolymorphSuperPowerPanel';
 
 interface SuperAgentsPanelProps {
   agents: SuperAgentDef[];
   dbSignedIn: boolean;
   onSaveAgent: (agent: SuperAgentDef) => Promise<void>;
   onDeleteAgent: (id: string) => Promise<void>;
+  onCreateAsset?: (asset: { path: string; content: string; description: string }) => void;
 }
 
 const EMPTY_AGENT: SuperAgentDef = {
@@ -25,6 +27,7 @@ export function SuperAgentsPanel({
   dbSignedIn,
   onSaveAgent,
   onDeleteAgent,
+  onCreateAsset,
 }: SuperAgentsPanelProps) {
   const [editing, setEditing] = useState<SuperAgentDef>(EMPTY_AGENT);
   const [saving, setSaving] = useState(false);
@@ -68,6 +71,8 @@ export function SuperAgentsPanel({
 
   return (
     <div className="space-y-5 min-w-0">
+      <PolymorphSuperPowerPanel agents={agents} dbSignedIn={dbSignedIn} onCreateAsset={onCreateAsset} />
+
       {/* 8 Superskills catalog */}
       <section className="space-y-2.5">
         <h2 className="text-sm font-semibold text-slate-900">

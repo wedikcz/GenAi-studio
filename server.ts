@@ -17,6 +17,9 @@ import { createRateLimiter } from './src/server/rateLimiter.ts';
 import { createStudioRouter } from './src/server/studioRoutes.ts';
 import { createWorkspaceRouter } from './src/server/workspaceRoutes.ts';
 import { attachNexusWebSocketServer } from './src/server/wsServer.ts';
+import { isDatabaseConfigured } from './src/db/index.ts';
+import { getJwksDocument } from './src/server/jwtService.ts';
+import { validateSafePublicUrl } from './src/server/cryptoAuth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -70,7 +73,152 @@ async function startServer() {
   const thinkRateLimit = createRateLimiter({ name: 'think', limit: 20, windowMs: 60_000 });
 
   app.get('/api/health', (_req: Request, res: Response) => {
-    res.json({ status: 'ok', files: ALL_PROJECT_FILES.length, backend: 'v10-postgres' });
+    res.json({ status: 'ok', files: ALL_PROJECT_FILES.length, backend: isDatabaseConfigured ? 'v10-postgres' : 'mock-in-memory' });
+  });
+
+  // Real-time defensive SSE diagnostic stream (read-only metadata, never leaks secrets)
+  const diagRateLimit = createRateLimiter({ name: 'diag', limit: 20, windowMs: 60_000 });
+  app.get('/api/v10/diagnostics/sse', diagRateLimit, async (req: Request, res: Response) => {
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    if (typeof res.flushHeaders === 'function') res.flushHeaders();
+
+    let closed = false;
+    req.on('close', () => {
+      closed = true;
+    });
+
+    const emit = (event: string, payload: Record<string, unknown>) => {
+      if (closed) return;
+      res.write(`event: ${event}\n`);
+      res.write(`data: ${JSON.stringify({ ...payload, ts: new Date().toISOString() })}\n\n`);
+    };
+
+    try {
+      emit('system', {
+        status: 'ok',
+        filesCount: ALL_PROJECT_FILES.length,
+        databaseMode: isDatabaseConfigured ? 'postgresql' : 'mock-in-memory',
+        geminiConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY !== 'MY_GEMINI_API_KEY'),
+      });
+
+      emit('security', {
+        xPoweredByHidden: true,
+        nosniff: true,
+        referrerPolicy: 'no-referrer',
+        rateLimitersActive: ['auth', 'archive', 'think', 'omni', 'diag'],
+        passiveOsintOnly: true,
+      });
+
+      const jwks = await getJwksDocument();
+      emit('jwks', {
+        algorithm: 'RS256',
+        activeKeyCount: jwks.keys.length,
+        privateKeysExposed: false,
+      });
+
+      emit('done', { ok: true, message: 'Diagnostický SSE stream dokončen.' });
+    } catch {
+      emit('done', { ok: false, message: 'Diagnostická sonda dokončena s částečným výsledkem.' });
+    } finally {
+      if (!closed) res.end();
+    }
+  });
+
+  // Passive SSRF-safe HTTP header & TLS posture probe (no body download, blocks private/loopback/metadata IPs)
+  app.post('/api/v10/diagnostics/passive-probe', diagRateLimit, async (req: Request, res: Response) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    if (!rawUrl || rawUrl.length > 512) {
+      res.status(400).json({ error: 'Zadejte platnou veřejnou HTTP/HTTPS URL (max. 512 znaků).' });
+      return;
+    }
+
+    const check = await validateSafePublicUrl(rawUrl);
+    if (!check.ok || !check.url) {
+      res.status(400).json({ error: check.reason || 'URL byla zablokována SSRF ochranou.' });
+      return;
+    }
+
+    const targetUrl = check.url;
+    const isHttps = targetUrl.protocol === 'https:';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const startedAt = Date.now();
+
+    try {
+      let upstream: globalThis.Response;
+      try {
+        upstream = await fetch(targetUrl.toString(), {
+          method: 'HEAD',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'AutonomousShip-PassiveAudit/1.0' },
+        });
+      } catch {
+        upstream = await fetch(targetUrl.toString(), {
+          method: 'GET',
+          redirect: 'manual',
+          signal: controller.signal,
+          headers: { 'User-Agent': 'AutonomousShip-PassiveAudit/1.0' },
+        });
+      }
+
+      const latencyMs = Date.now() - startedAt;
+      // Immediately cancel any response body so we only inspect headers passively
+      if (upstream.body) {
+        try {
+          await upstream.body.cancel();
+        } catch {
+          // ignore
+        }
+      }
+
+      const safeHeaderNames = [
+        'content-security-policy',
+        'strict-transport-security',
+        'x-content-type-options',
+        'x-frame-options',
+        'referrer-policy',
+        'permissions-policy',
+        'cross-origin-opener-policy',
+        'cross-origin-resource-policy',
+        'server',
+        'location',
+      ];
+      const headers: Record<string, string> = {};
+      for (const name of safeHeaderNames) {
+        const val = upstream.headers.get(name);
+        if (val) headers[name] = val.slice(0, 500);
+      }
+
+      const rawHeadersText = Object.entries(headers)
+        .filter(([k]) => k !== 'server' && k !== 'location')
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('\n');
+
+      res.json({
+        ok: true,
+        url: targetUrl.toString(),
+        hostname: targetUrl.hostname,
+        tls: isHttps,
+        status: upstream.status,
+        redirected: upstream.status >= 300 && upstream.status < 400,
+        latencyMs,
+        headers,
+        rawHeadersText,
+        checkedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.name === 'AbortError'
+          ? 'Požadavek vypršel (limit 5 s).'
+          : 'Pasivní kontrola selhala: cílový server neodpověděl.';
+      res.status(502).json({ error: msg });
+    } finally {
+      clearTimeout(timer);
+    }
   });
 
   // Mount live PAVELAI NEXUS V10 API backed by Cloud SQL PostgreSQL

@@ -1,5 +1,5 @@
 import { desc, eq } from 'drizzle-orm';
-import { db } from '../db/index.ts';
+import { db, isDatabaseConfigured } from '../db/index.ts';
 import { nexusSigningKeys } from '../db/schema.ts';
 import {
   generateRs256KeyPair,
@@ -16,7 +16,22 @@ export interface ActiveSigningKey {
   publicJwk: PublicJwk;
 }
 
+// Ephemeral in-memory keyring used only when Cloud SQL is not configured
+const memorySigningKeys: ActiveSigningKey[] = [];
+
 export async function getOrCreateActiveSigningKey(): Promise<ActiveSigningKey> {
+  if (!isDatabaseConfigured) {
+    if (memorySigningKeys.length === 0) {
+      const generated = generateRs256KeyPair('nexus-rs256');
+      memorySigningKeys.unshift({
+        kid: generated.kid,
+        privateKeyPem: generated.privateKeyPem,
+        publicJwk: generated.publicJwk,
+      });
+    }
+    return memorySigningKeys[0];
+  }
+
   const existing = await db
     .select()
     .from(nexusSigningKeys)
@@ -54,6 +69,22 @@ export async function rotateSigningKey(): Promise<{
   activeKey: PublicJwk;
   jwks: { keys: PublicJwk[] };
 }> {
+  if (!isDatabaseConfigured) {
+    const previousKids = memorySigningKeys.slice(0, 1).map((k) => k.kid);
+    const generated = generateRs256KeyPair('nexus-rs256');
+    memorySigningKeys.unshift({
+      kid: generated.kid,
+      privateKeyPem: generated.privateKeyPem,
+      publicJwk: generated.publicJwk,
+    });
+    if (memorySigningKeys.length > 5) memorySigningKeys.length = 5;
+    return {
+      previousKids,
+      activeKey: generated.publicJwk,
+      jwks: { keys: memorySigningKeys.map((k) => k.publicJwk) },
+    };
+  }
+
   const previousActive = await db
     .select({ kid: nexusSigningKeys.kid })
     .from(nexusSigningKeys)
@@ -87,6 +118,10 @@ export async function rotateSigningKey(): Promise<{
 export async function getJwksDocument(): Promise<{ keys: PublicJwk[] }> {
   // Ensure at least one active signing key exists when JWKS is fetched
   await getOrCreateActiveSigningKey();
+  if (!isDatabaseConfigured) {
+    return { keys: memorySigningKeys.map((k) => k.publicJwk) };
+  }
+
   const rows = await db
     .select({
       publicJwk: nexusSigningKeys.publicJwk,

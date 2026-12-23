@@ -21,12 +21,17 @@ import {
   type NexusUserProfile,
 } from '../lib/apiClient';
 import { signInWithGoogle, signOutFirebase } from '../lib/firebase';
+import type { ProjectFile } from '../data/types';
 import { AdminConsolePanel } from './AdminConsolePanel';
+import { CyberDefenseMultiToolPanel } from './CyberDefenseMultiToolPanel';
 import { McpRunnerPanel } from './McpRunnerPanel';
 
-type AuthLabSubTab = 'auth' | 'mcp' | 'admin';
+type AuthLabSubTab = 'auth' | 'mcp' | 'defense' | 'admin';
 
 interface AuthLabViewProps {
+  files?: ProjectFile[];
+  overrides?: Record<string, string>;
+  onApplyOverride?: (path: string, content: string) => void;
   onOpenFile: (path: string) => void;
   onAuthChange?: (user: NexusUserProfile | null) => void;
 }
@@ -70,7 +75,7 @@ interface JwksResponse {
   keys: Array<{ kty: string; use: string; alg: string; kid: string; n: string; e: string }>;
 }
 
-export function AuthLabView({ onOpenFile, onAuthChange }: AuthLabViewProps) {
+export function AuthLabView({ files, overrides, onApplyOverride, onOpenFile, onAuthChange }: AuthLabViewProps) {
   const [subTab, setSubTab] = useState<AuthLabSubTab>('auth');
   const [statusLoading, setStatusLoading] = useState(true);
   const [needsBootstrap, setNeedsBootstrap] = useState(false);
@@ -609,6 +614,7 @@ export function AuthLabView({ onOpenFile, onAuthChange }: AuthLabViewProps) {
           [
             { id: 'auth', label: 'Auth & JWT' },
             { id: 'mcp', label: 'OSINT & MCP Runner' },
+            { id: 'defense', label: 'CyberNetworking & Audit' },
             { id: 'admin', label: 'Správa rolí & relací' },
           ] as Array<{ id: AuthLabSubTab; label: string }>
         ).map((tab) => (
@@ -631,6 +637,15 @@ export function AuthLabView({ onOpenFile, onAuthChange }: AuthLabViewProps) {
         <McpRunnerPanel
           user={user}
           onGoToAuth={() => setSubTab('auth')}
+          onOpenFile={onOpenFile}
+        />
+      )}
+
+      {subTab === 'defense' && (
+        <CyberDefenseMultiToolPanel
+          files={files}
+          overrides={overrides}
+          onApplyOverride={onApplyOverride}
           onOpenFile={onOpenFile}
         />
       )}

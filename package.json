@@ -26,6 +26,7 @@
     "firebase-admin": "^14.7.0",
     "jszip": "^3.10.2",
     "lucide-react": "^0.546.0",
+    "mp4-muxer": "^5.2.2",
     "pg": "^8.23.1",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

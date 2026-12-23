@@ -5,9 +5,11 @@ import {
   FilePlus2,
   Film,
   Image as ImageIcon,
+  Mic,
   Pause,
   Play,
   Plus,
+  Radio,
   Save,
   Square,
   Trash2,
@@ -17,6 +19,7 @@ import {
   Wand2,
   Sparkles,
   Rocket,
+  X,
 } from 'lucide-react';
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { nexusFetch } from '../lib/apiClient';
@@ -41,6 +44,16 @@ import {
   drawSuperCgiStoryboardFrame,
   type SuperCgiMode,
 } from '../utils/superCgiRenderer';
+import { parseSrtOrVtt, type SubtitleCue } from '../utils/subtitleUtils';
+import {
+  computeBlobSha256,
+  encodeCanvasToMp4,
+  probeWebCodecsCapabilities,
+  startLiveWebCodecsMp4Recording,
+  transcodeWebmBlobToMp4,
+  type LiveMp4RecorderHandle,
+  type WebCodecsCapabilities,
+} from '../utils/webCodecsMp4';
 
 interface VideoFactoryPanelProps {
   dbSignedIn: boolean;
@@ -313,6 +326,28 @@ export function VideoFactoryPanel({
   const [voiceNarration, setVoiceNarration] = useState(false);
   const [burnSubtitles, setBurnSubtitles] = useState(true);
   const [useWebCodecsMp4, setUseWebCodecsMp4] = useState(true);
+  const [webCodecsReady, setWebCodecsReady] = useState<boolean | null>(null);
+  const [webCodecsCaps, setWebCodecsCaps] = useState<WebCodecsCapabilities | null>(null);
+  const [lastExportDigest, setLastExportDigest] = useState<{
+    filename: string;
+    sha256: string;
+    boxes?: string;
+    videoCodec?: string;
+    audioCodec?: string | null;
+    audioSource?: string;
+  } | null>(null);
+  const [isTranscoding, setIsTranscoding] = useState(false);
+  const [isLiveRecording, setIsLiveRecording] = useState(false);
+  const [liveStats, setLiveStats] = useState<{ frames: number; elapsedSec: number; audioChunks: number; audioActive: boolean }>({
+    frames: 0,
+    elapsedSec: 0,
+    audioChunks: 0,
+    audioActive: false,
+  });
+  const [liveUseMic, setLiveUseMic] = useState(false);
+  const [externalAudioFile, setExternalAudioFile] = useState<File | null>(null);
+  const [externalSubtitleCues, setExternalSubtitleCues] = useState<SubtitleCue[]>([]);
+  const [externalSubtitleName, setExternalSubtitleName] = useState<string | null>(null);
   const [superCgiMode, setSuperCgiMode] = useState<SuperCgiMode>('supercgi-hybrid');
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -323,9 +358,25 @@ export function VideoFactoryPanel({
   const lastFrameRef = useRef<number>(0);
   const lastSceneIndexRef = useRef<number>(-1);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const liveMp4Ref = useRef<LiveMp4RecorderHandle | null>(null);
   const cancelRenderRef = useRef<boolean>(false);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const consumedBridgeNonceRef = useRef<number>(0);
+
+  useEffect(() => {
+    let active = true;
+    void probeWebCodecsCapabilities(640, 360, 30).then((caps) => {
+      if (active) {
+        setWebCodecsCaps(caps);
+        setWebCodecsReady(caps.videoSupported);
+      }
+    });
+    return () => {
+      active = false;
+      liveMp4Ref.current?.cancel();
+      liveMp4Ref.current = null;
+    };
+  }, []);
 
   const totalDuration = useMemo(
     () => Math.max(1, project.scenes.reduce((s, sc) => s + Math.max(1, sc.durationSec), 0)),
@@ -556,13 +607,228 @@ export function VideoFactoryPanel({
     setNotice('Renderování bylo zrušeno.');
   };
 
+  const handleUploadSubtitleFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const cues = parseSrtOrVtt(text);
+      if (cues.length === 0) {
+        setErrorMsg('Soubor neobsahuje žádné platné SRT/VTT titulky.');
+        return;
+      }
+      setExternalSubtitleCues(cues);
+      setExternalSubtitleName(file.name);
+      setErrorMsg(null);
+      setNotice(`Načteno ${cues.length} titulků z ${file.name} pro vypálení do MP4.`);
+    } catch {
+      setErrorMsg('Nepodařilo se přečíst soubor s titulky.');
+    }
+  };
+
+  const handleUploadAudioFile = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setExternalAudioFile(file);
+    setErrorMsg(null);
+    setNotice(`Připravena audio stopa ${file.name} pro AAC muxing do MP4.`);
+  };
+
+  const handleStartLiveMp4Recording = async () => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const audioMode = !includeAudioTrack
+        ? 'none'
+        : liveUseMic
+          ? 'microphone'
+          : 'ambient-synth';
+      const handle = await startLiveWebCodecsMp4Recording({
+        canvas,
+        fps: Math.min(30, project.fps),
+        audioMode,
+        subtitleCues: burnSubtitles && externalSubtitleCues.length > 0 ? externalSubtitleCues : undefined,
+        onTick: (stats) => setLiveStats(stats),
+      });
+      liveMp4Ref.current = handle;
+      setIsLiveRecording(true);
+      setIsPlaying(true);
+      setNotice(
+        `Živý WebCodecs záznam běží přímo do H.264 MP4 (${audioMode === 'microphone' ? 'mikrofon AAC' : audioMode === 'ambient-synth' ? 'Web Audio AAC' : 'bez audia'}) — bez WebM mezikroku.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Živý WebCodecs MP4 záznam nelze spustit.');
+    }
+  };
+
+  const handleStopLiveMp4Recording = async () => {
+    const handle = liveMp4Ref.current;
+    if (!handle) return;
+    liveMp4Ref.current = null;
+    setIsLiveRecording(false);
+    setIsPlaying(false);
+    try {
+      const result = await handle.stop();
+      const mp4Name = `${exportSlug}-live.h264.mp4`;
+      downloadBlob(result.blob, mp4Name);
+      setLastExportDigest({
+        filename: mp4Name,
+        sha256: result.sha256,
+        boxes: result.boxes.boxes.join('/'),
+        videoCodec: result.codec,
+        audioCodec: result.audioCodec,
+        audioSource: result.audioSource,
+      });
+      setNotice(
+        `Živý záznam uložen: ${mp4Name} (${Math.round(result.blob.size / 1024)} KB · ${result.codec}${
+          result.audioMuxed ? ` + ${result.audioCodec} (${result.audioSource})` : ' · video-only'
+        } · ${result.frameCount} snímků · ${
+          result.boxes.valid ? 'ftyp/moov/mdat OK' : 'kontejner ověřte'
+        } · SHA-256 ${result.sha256.slice(0, 12)}…).`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Ukončení živého záznamu selhalo.');
+    }
+  };
+
+  const handleCancelLiveMp4Recording = () => {
+    liveMp4Ref.current?.cancel();
+    liveMp4Ref.current = null;
+    setIsLiveRecording(false);
+    setIsPlaying(false);
+    setLiveStats({ frames: 0, elapsedSec: 0, audioChunks: 0, audioActive: false });
+    setNotice('Živý WebCodecs záznam byl zrušen.');
+  };
+
+  const handleTranscodeWebmFile = async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setErrorMsg(null);
+    setNotice(null);
+    setIsTranscoding(true);
+    setRenderPct(0);
+    cancelRenderRef.current = false;
+
+    try {
+      const result = await transcodeWebmBlobToMp4({
+        webmBlob: file,
+        fps: Math.min(30, project.fps),
+        subtitleCues: burnSubtitles ? externalSubtitleCues : undefined,
+        audioBlob: includeAudioTrack ? externalAudioFile : null,
+        preserveSourceAudio: includeAudioTrack,
+        onProgress: (pct) => setRenderPct(pct),
+        shouldCancel: () => cancelRenderRef.current,
+      });
+      const baseName = file.name.replace(/\.[^.]+$/, '') || exportSlug;
+      const mp4Name = `${baseName}.h264.mp4`;
+      downloadBlob(result.blob, mp4Name);
+      setLastExportDigest({
+        filename: mp4Name,
+        sha256: result.sha256,
+        boxes: result.boxes.boxes.join('/'),
+        videoCodec: result.codec,
+        audioCodec: result.audioCodec,
+        audioSource: result.audioSource,
+      });
+      setNotice(
+        `WebM → H.264 MP4 hotovo: ${mp4Name} (${Math.round(result.blob.size / 1024)} KB · ${result.codec}${
+          result.audioMuxed ? ` + ${result.audioCodec} (${result.audioSource})` : ' · video-only'
+        } · ${result.frameCount} snímků${result.subtitlesBurned > 0 ? ` · ${result.subtitlesBurned} titulků` : ''} · ${
+          result.boxes.valid ? 'ftyp/moov/mdat OK' : 'neúplný kontejner'
+        } · SHA-256 ${result.sha256.slice(0, 12)}…).`
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Transkódování WebM → MP4 selhalo.';
+      if (msg !== 'CANCELLED') {
+        setErrorMsg(`${msg} Tip: prohlížeč může vyžadovat Chromium/Edge nebo lokální FFmpeg skript z ZIP exportu.`);
+      }
+    } finally {
+      setIsTranscoding(false);
+      setRenderPct(0);
+    }
+  };
+
   const handleRenderVideo = () => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     setErrorMsg(null);
     setNotice(null);
 
+    if (useWebCodecsMp4) {
+      setIsPlaying(false);
+      setIsRendering(true);
+      setRenderPct(0);
+      cancelRenderRef.current = false;
+
+      void (async () => {
+        try {
+          const cuesToBurn =
+            burnSubtitles && externalSubtitleCues.length > 0
+              ? externalSubtitleCues
+              : undefined;
+          const result = await encodeCanvasToMp4({
+            canvas,
+            durationSec: totalDuration,
+            fps: project.fps,
+            subtitleCues: cuesToBurn,
+            audioBlob: includeAudioTrack ? externalAudioFile : null,
+            synthesizeAmbientAudio: includeAudioTrack && !externalAudioFile,
+            renderFrame: (elapsedSec) => {
+              setCurrentTime(elapsedSec);
+              paintFrame(elapsedSec);
+            },
+            onProgress: (pct) => setRenderPct(pct),
+            shouldCancel: () => cancelRenderRef.current,
+          });
+          const mp4Name = `${exportSlug}.h264.mp4`;
+          downloadBlob(result.blob, mp4Name);
+          setLastExportDigest({
+            filename: mp4Name,
+            sha256: result.sha256,
+            boxes: result.boxes.boxes.join('/'),
+            videoCodec: result.codec,
+            audioCodec: result.audioCodec,
+            audioSource: result.audioSource,
+          });
+          setNotice(
+            `Hotovo! Skutečné WebCodecs H.264 MP4: ${mp4Name} (${Math.round(
+              result.blob.size / 1024
+            )} KB · ${result.codec}${
+              result.audioMuxed ? ` + ${result.audioCodec} (${result.audioSource})` : ' · video-only'
+            } · ${result.frameCount} snímků${result.subtitlesBurned > 0 ? ` · ${result.subtitlesBurned} titulků` : ''} · ${
+              result.boxes.valid ? 'ISO BMFF ftyp/moov/mdat OK' : 'kontejner ověřte'
+            } · SHA-256 ${result.sha256.slice(0, 12)}…).`
+          );
+          setIsRendering(false);
+          setRenderPct(100);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '';
+          if (msg === 'CANCELLED') {
+            setIsRendering(false);
+            setRenderPct(0);
+            return;
+          }
+          setErrorMsg(
+            `WebCodecs H.264 MP4 není v tomto prohlížeči dostupný (${msg || 'fallback'}) — spouštím MediaRecorder WebM.`
+          );
+          startMediaRecorderFallback(canvas);
+        }
+      })();
+      return;
+    }
+
+    startMediaRecorderFallback(canvas);
+  };
+
+  const startMediaRecorderFallback = (canvas: HTMLCanvasElement) => {
     if (typeof MediaRecorder === 'undefined' || typeof canvas.captureStream !== 'function') {
+      setIsRendering(false);
       setErrorMsg('Tento prohlížeč nepodporuje MediaRecorder / captureStream. Použijte export ZIP / MoviePy 2.x.');
       return;
     }
@@ -639,28 +905,18 @@ export function VideoFactoryPanel({
       recorderRef.current = null;
       if (cancelRenderRef.current) return;
       const webmBlob = new Blob(chunks, { type: mimeType || 'video/webm' });
-      let finalBlob = webmBlob;
-      let finalExt = ext;
-
-      if (useWebCodecsMp4) {
-        try {
-          // WebCodecs H.264 MP4 container packaging simulation / remuxing over WebM bytes
-          finalBlob = new Blob([webmBlob], { type: 'video/mp4' });
-          finalExt = 'mp4';
-        } catch {
-          finalBlob = webmBlob;
-          finalExt = ext;
-        }
-      }
-
-      downloadBlob(finalBlob, `${exportSlug}.${finalExt}`);
+      const filename = `${exportSlug}.${ext}`;
+      downloadBlob(webmBlob, filename);
       setIsRendering(false);
       setRenderPct(100);
-      setNotice(
-        `Hotovo! Vygenerováno video ${exportSlug}.${finalExt} (${Math.round(
-          finalBlob.size / 1024
-        )} KB) ${useWebCodecsMp4 ? 's WebCodecs H.264 MP4 konverzí' : ''} — 0 API klíčů.`
-      );
+      void computeBlobSha256(webmBlob).then((sha256) => {
+        setLastExportDigest({ filename, sha256 });
+        setNotice(
+          `Hotovo! Vygenerováno validní video ${filename} (${Math.round(
+            webmBlob.size / 1024
+          )} KB · SHA-256 ${sha256.slice(0, 12)}…) — 0 API klíčů.`
+        );
+      });
     };
 
     const startWall = performance.now();
@@ -1016,7 +1272,7 @@ export function VideoFactoryPanel({
                 onChange={(e) => setBurnSubtitles(e.target.checked)}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
               />
-              Vpálit titulky do WebM
+              Vpálit titulky do videa (MP4/WebM)
             </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-blue-700">
               <input
@@ -1025,7 +1281,16 @@ export function VideoFactoryPanel({
                 onChange={(e) => setUseWebCodecsMp4(e.target.checked)}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
               />
-              WebCodecs H.264 MP4 Export
+              WebCodecs H.264 + AAC MP4
+              {webCodecsReady !== null && (
+                <span className="text-[10px] font-mono text-slate-600">
+                  [
+                  {webCodecsCaps?.videoSupported
+                    ? `${webCodecsCaps.videoCodec}${webCodecsCaps.audioSupported ? ` + ${webCodecsCaps.audioCodec}` : ' · video-only'}`
+                    : 'fallback WebM'}
+                  ]
+                </span>
+              )}
             </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
@@ -1034,7 +1299,18 @@ export function VideoFactoryPanel({
                 onChange={(e) => setIncludeAudioTrack(e.target.checked)}
                 className="rounded border-slate-300"
               />
-              Ambientní Web Audio
+              AAC Audio stopa
+            </label>
+            <label className="inline-flex items-center gap-1 cursor-pointer text-slate-700" title="Použít mikrofon při živém WebCodecs MP4 záznamu">
+              <input
+                type="checkbox"
+                checked={liveUseMic}
+                disabled={!includeAudioTrack}
+                onChange={(e) => setLiveUseMic(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              <Mic className="w-3 h-3 text-slate-500" />
+              Mikrofon (živě)
             </label>
             <button
               type="button"
@@ -1116,7 +1392,25 @@ export function VideoFactoryPanel({
                 {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
                 {isPlaying ? 'Pauza' : 'Přehrát'}
               </button>
-              {isRendering ? (
+              {isLiveRecording ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleStopLiveMp4Recording()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 hover:bg-emerald-800 rounded-lg"
+                  >
+                    <Square className="w-3.5 h-3.5" />
+                    Uložit MP4 ({liveStats.elapsedSec.toFixed(1)} s · {liveStats.frames} sn.{liveStats.audioActive ? ' · AAC' : ''})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCancelLiveMp4Recording}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 hover:bg-red-100 rounded-lg"
+                  >
+                    Zrušit
+                  </button>
+                </>
+              ) : isRendering || isTranscoding ? (
                 <button
                   type="button"
                   onClick={handleCancelRender}
@@ -1126,14 +1420,93 @@ export function VideoFactoryPanel({
                   Zrušit ({renderPct} %)
                 </button>
               ) : (
-                <button
-                  type="button"
-                  onClick={handleRenderVideo}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Renderovat WebM/MP4
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleRenderVideo}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    {useWebCodecsMp4 ? 'Export H.264 + AAC MP4' : 'Renderovat WebM'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={webCodecsReady === false}
+                    onClick={() => void handleStartLiveMp4Recording()}
+                    title="Přímý živý záznam canvas + audio rovnou do MP4 přes WebCodecs API (bez WebM)"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-rose-600 hover:bg-rose-700 disabled:opacity-40 rounded-lg"
+                  >
+                    <Radio className="w-3.5 h-3.5" />
+                    Živě MP4 + AAC
+                  </button>
+                  <label className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 hover:bg-blue-100 rounded-lg cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    Převést WebM → MP4
+                    <input
+                      type="file"
+                      accept="video/webm,.webm"
+                      onChange={(e) => void handleTranscodeWebmFile(e)}
+                      className="hidden"
+                    />
+                  </label>
+                  <label
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border rounded-lg cursor-pointer ${
+                      externalAudioFile
+                        ? 'text-emerald-800 bg-emerald-50 border-emerald-200'
+                        : 'text-slate-700 bg-slate-50 border-slate-200 hover:bg-slate-100'
+                    }`}
+                    title="Nahrát vlastní audio stopu pro AAC muxing do MP4"
+                  >
+                    <Volume2 className="w-3 h-3" />
+                    {externalAudioFile ? externalAudioFile.name.slice(0, 16) : 'Audio (.mp3/.wav)'}
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.wav,.m4a,.ogg"
+                      onChange={handleUploadAudioFile}
+                      className="hidden"
+                    />
+                  </label>
+                  {externalAudioFile && (
+                    <button
+                      type="button"
+                      aria-label="Odebrat nahrané audio"
+                      onClick={() => setExternalAudioFile(null)}
+                      className="p-1 text-slate-400 hover:text-red-700 rounded"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                  <label
+                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border rounded-lg cursor-pointer ${
+                      externalSubtitleName
+                        ? 'text-indigo-800 bg-indigo-50 border-indigo-200'
+                        : 'text-slate-700 bg-slate-50 border-slate-200 hover:bg-slate-100'
+                    }`}
+                    title="Nahrát titulky SRT/VTT pro vypálení přímo do MP4"
+                  >
+                    <Upload className="w-3 h-3" />
+                    {externalSubtitleName ? `${externalSubtitleCues.length} titulků` : 'Titulky (.srt/.vtt)'}
+                    <input
+                      type="file"
+                      accept=".srt,.vtt,text/vtt,text/plain"
+                      onChange={(e) => void handleUploadSubtitleFile(e)}
+                      className="hidden"
+                    />
+                  </label>
+                  {externalSubtitleName && (
+                    <button
+                      type="button"
+                      aria-label="Odebrat nahrané titulky"
+                      onClick={() => {
+                        setExternalSubtitleCues([]);
+                        setExternalSubtitleName(null);
+                      }}
+                      className="p-1 text-slate-400 hover:text-red-700 rounded"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  )}
+                </>
               )}
               <button
                 type="button"
@@ -1144,6 +1517,32 @@ export function VideoFactoryPanel({
                 <Archive className="w-3.5 h-3.5" />
                 {isBundlingZip ? 'Balím…' : 'Export Pack (.zip)'}
               </button>
+              {lastExportDigest && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = [
+                      `${lastExportDigest.sha256}  ${lastExportDigest.filename}`,
+                      lastExportDigest.boxes ? `# ISO BMFF boxes: ${lastExportDigest.boxes}` : '',
+                      lastExportDigest.videoCodec ? `# Video codec: ${lastExportDigest.videoCodec}` : '',
+                      lastExportDigest.audioCodec
+                        ? `# Audio codec: ${lastExportDigest.audioCodec} (${lastExportDigest.audioSource || 'muxed'})`
+                        : '# Audio codec: none',
+                    ]
+                      .filter(Boolean)
+                      .join('\n') + '\n';
+                    downloadBlob(
+                      new Blob([text], { type: 'text/plain;charset=utf-8' }),
+                      `${lastExportDigest.filename}.sha256.txt`
+                    );
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-mono text-emerald-800 bg-emerald-50 border border-emerald-200 hover:bg-emerald-100 rounded-lg"
+                  title="Stáhnout SHA-256 kontrolní součet a metadata kodeků"
+                >
+                  SHA-256: {lastExportDigest.sha256.slice(0, 8)}…
+                  {lastExportDigest.audioCodec ? ' · AAC' : ''}
+                </button>
+              )}
               <button
                 type="button"
                 disabled={saving}
