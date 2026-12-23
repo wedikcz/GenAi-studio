@@ -1,0 +1,6 @@
+{
+  "name": "Autonomous Ship v10",
+  "description": "Kompletní archiv a pracovní prostředí architektury Autonomous Ship v10 s přímým stažením ZIP balíčku, prohlížečem a editorem všech 44 souborů, interaktivní topologií a deep-thinking asistentem.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
