@@ -242,6 +242,26 @@ export function VisionMediaStudioPanel({
     }
   };
 
+  const handleDownload4kPng = async () => {
+    if (!activeVisual || exportingFormat) return;
+    setExportingFormat('png-4k');
+    setImgNotice(null);
+    const slug = buildExportSlug(activeVisual.title, 'nexus-visual-4k');
+    try {
+      const isVertical = activeVisual.aspectRatio === '9:16';
+      const isSquare = activeVisual.aspectRatio === '1:1';
+      const w = isVertical ? 2160 : isSquare ? 3840 : 3840;
+      const h = isVertical ? 3840 : isSquare ? 3840 : 2160;
+      const blob = await svgToRasterBlob(activeVisual.svg, w, h, 'image/png');
+      triggerDownload(blob, `${slug}.png`);
+      setImgNotice(`Stažen 4K Ultra-HD plakát ${slug}.png (${w}×${h} px, ${Math.round(blob.size / 1024)} KB)!`);
+    } catch (err) {
+      setImgNotice(err instanceof Error ? err.message : 'Export 4K obrázku selhal.');
+    } finally {
+      setExportingFormat(null);
+    }
+  };
+
   const handleSendImageToVideo = async () => {
     if (!activeVisual) return;
     try {
@@ -343,6 +363,43 @@ export function VisionMediaStudioPanel({
                 />
                 Zkusit Gemini Free SVG (server)
               </label>
+            </div>
+
+            {/* SuperCGI 4K Poster Presets */}
+            <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-gradient-to-r from-slate-950 via-slate-900 to-indigo-950 border border-indigo-500/30 rounded-xl text-white shadow-xs">
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-indigo-500/20 text-indigo-300 border border-indigo-400/30">
+                  GenAI Studio SuperCGI
+                </span>
+                <span className="text-xs font-semibold text-slate-100">
+                  Autonomous Ship v10 4K Plakáty
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImgPrompt('Autonomous Ship v10 SuperCGI Flagship Cyber Core & Quantum Shaders');
+                    setImgAspect('16:9');
+                    setImgStyle('obsidian');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-500 rounded-lg transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Preset 16:9 4K Plakát
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setImgPrompt('Autonomous Ship v10 SuperCGI Flagship Cyber Core & Quantum Shaders');
+                    setImgAspect('9:16');
+                    setImgStyle('obsidian');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-indigo-200 bg-slate-800 hover:bg-slate-700 border border-slate-700 rounded-lg transition-colors"
+                >
+                  Preset 9:16 Shorts
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-col sm:flex-row gap-2">
@@ -460,8 +517,17 @@ export function VisionMediaStudioPanel({
                 />
               </div>
 
-              {/* Export Bar: PNG, WebP, JPEG, SVG, Add to ZIP */}
+              {/* Export Bar: 4K PNG, PNG, WebP, JPEG, SVG, Add to ZIP */}
               <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={exportingFormat !== null}
+                  onClick={() => void handleDownload4kPng()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 disabled:opacity-50 rounded-lg shadow-2xs"
+                >
+                  <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                  Stáhnout 4K PNG (3840px)
+                </button>
                 {(['png', 'webp', 'jpeg', 'svg'] as const).map((fmt) => (
                   <button
                     key={fmt}

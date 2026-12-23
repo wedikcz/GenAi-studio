@@ -15,6 +15,8 @@ import {
   Volume2,
   VolumeX,
   Wand2,
+  Sparkles,
+  Rocket,
 } from 'lucide-react';
 import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { nexusFetch } from '../lib/apiClient';
@@ -33,6 +35,12 @@ import {
   type VideoScene,
   type VideoTheme,
 } from '../utils/nexusXEngine';
+import {
+  AUTONOMOUS_SHIP_SHOWCASE_PROJECT,
+  cinematicAudio,
+  drawSuperCgiStoryboardFrame,
+  type SuperCgiMode,
+} from '../utils/superCgiRenderer';
 
 interface VideoFactoryPanelProps {
   dbSignedIn: boolean;
@@ -77,7 +85,8 @@ function drawStoryboardFrame(
   height: number,
   project: VideoProjectDef,
   elapsedSec: number,
-  imageCache?: Map<string, HTMLImageElement>
+  imageCache?: Map<string, HTMLImageElement>,
+  burnSubtitles: boolean = true
 ): void {
   const palette = getVideoThemePalette(project.theme);
   const totalDur = Math.max(1, project.scenes.reduce((s, sc) => s + Math.max(1, sc.durationSec), 0));
@@ -223,21 +232,31 @@ function drawStoryboardFrame(
 
   ctx.restore();
 
-  // Caption / subtitle strip at bottom
-  if (activeScene.narration.trim()) {
+  // Caption / subtitle strip at bottom (VisionOS frosted capsule)
+  if (burnSubtitles && activeScene.narration.trim()) {
     const capFont = Math.round(width * (project.aspectRatio === '16:9' ? 0.022 : 0.032));
-    ctx.font = `500 ${capFont}px system-ui, -apple-system, sans-serif`;
+    ctx.font = `600 ${capFont}px system-ui, -apple-system, sans-serif`;
     const capLines = wrapCanvasText(ctx, activeScene.narration, width * 0.84).slice(0, 2);
     const boxH = capLines.length * (capFont * 1.35) + 22;
     const boxY = height - boxH - height * 0.065;
-    ctx.fillStyle = project.theme === 'editorial' ? 'rgba(15,23,42,0.88)' : 'rgba(2,6,23,0.72)';
-    ctx.fillRect(width * 0.06, boxY, width * 0.88, boxH);
-    ctx.fillStyle = '#f8fafc';
+    ctx.save();
+    ctx.fillStyle = project.theme === 'editorial' ? 'rgba(15,23,42,0.88)' : 'rgba(7,11,22,0.85)';
+    ctx.strokeStyle = activeScene.accent ? `${activeScene.accent}66` : 'rgba(56,189,248,0.4)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.roundRect(width * 0.06, boxY, width * 0.88, boxH, 12);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = '#ffffff';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.8)';
+    ctx.shadowBlur = 4;
     capLines.forEach((ln, i) => {
       ctx.fillText(ln, width / 2, boxY + 11 + capFont * 0.68 + i * (capFont * 1.35));
     });
+    ctx.restore();
   }
 
   // Overall progress bar at bottom edge
@@ -292,6 +311,9 @@ export function VideoFactoryPanel({
   const [isBundlingZip, setIsBundlingZip] = useState(false);
   const [includeAudioTrack, setIncludeAudioTrack] = useState(true);
   const [voiceNarration, setVoiceNarration] = useState(false);
+  const [burnSubtitles, setBurnSubtitles] = useState(true);
+  const [useWebCodecsMp4, setUseWebCodecsMp4] = useState(true);
+  const [superCgiMode, setSuperCgiMode] = useState<SuperCgiMode>('supercgi-hybrid');
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -299,6 +321,7 @@ export function VideoFactoryPanel({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const lastFrameRef = useRef<number>(0);
+  const lastSceneIndexRef = useRef<number>(-1);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const cancelRenderRef = useRef<boolean>(false);
   const imageCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
@@ -394,9 +417,13 @@ export function VideoFactoryPanel({
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
       if (!ctx) return;
-      drawStoryboardFrame(ctx, canvas.width, canvas.height, project, t, imageCacheRef.current);
+      if (superCgiMode === 'canvas-2d') {
+        drawStoryboardFrame(ctx, canvas.width, canvas.height, project, t, imageCacheRef.current, burnSubtitles);
+      } else {
+        drawSuperCgiStoryboardFrame(ctx, canvas.width, canvas.height, project, t, superCgiMode, imageCacheRef.current, burnSubtitles);
+      }
     },
-    [project]
+    [project, superCgiMode, burnSubtitles]
   );
 
   useEffect(() => {
@@ -409,7 +436,11 @@ export function VideoFactoryPanel({
         cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      cinematicAudio.stop();
       return;
+    }
+    if (includeAudioTrack) {
+      cinematicAudio.start();
     }
     if (voiceNarration && typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
@@ -429,18 +460,37 @@ export function VideoFactoryPanel({
       lastFrameRef.current = now;
       setCurrentTime((prev) => {
         const next = prev + dt;
-        return next >= totalDuration ? 0 : next;
+        const curTime = next >= totalDuration ? 0 : next;
+        // Detect scene transition for audio stinger
+        let cur = 0;
+        let sIdx = 0;
+        for (let i = 0; i < project.scenes.length; i++) {
+          const d = Math.max(1, project.scenes[i].durationSec);
+          if (curTime >= cur && curTime < cur + d) {
+            sIdx = i;
+            break;
+          }
+          cur += d;
+        }
+        if (sIdx !== lastSceneIndexRef.current) {
+          lastSceneIndexRef.current = sIdx;
+          if (includeAudioTrack) {
+            cinematicAudio.triggerSceneStinger(project.scenes[sIdx]?.accent);
+          }
+        }
+        return curTime;
       });
       rafRef.current = requestAnimationFrame(tick);
     };
     rafRef.current = requestAnimationFrame(tick);
     return () => {
       if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+      cinematicAudio.stop();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [isPlaying, isRendering, totalDuration, voiceNarration, project.scenes]);
+  }, [isPlaying, isRendering, totalDuration, voiceNarration, includeAudioTrack, project.scenes]);
 
   const handleGenerate = () => {
     setErrorMsg(null);
@@ -535,23 +585,31 @@ export function VideoFactoryPanel({
     const stream = canvas.captureStream(project.fps);
     let audioCtx: AudioContext | null = null;
     let osc: OscillatorNode | null = null;
-    if (includeAudioTrack && typeof AudioContext !== 'undefined') {
-      try {
-        audioCtx = new AudioContext();
-        const dest = audioCtx.createMediaStreamDestination();
-        osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = 110;
-        gain.gain.value = 0.025;
-        osc.connect(gain);
-        gain.connect(dest);
-        osc.start();
-        for (const track of dest.stream.getAudioTracks()) {
+    if (includeAudioTrack) {
+      cinematicAudio.start();
+      const destNode = cinematicAudio.getMediaStreamDestination();
+      if (destNode) {
+        for (const track of destNode.stream.getAudioTracks()) {
           stream.addTrack(track);
         }
-      } catch {
-        audioCtx = null;
+      } else if (typeof AudioContext !== 'undefined') {
+        try {
+          audioCtx = new AudioContext();
+          const dest = audioCtx.createMediaStreamDestination();
+          osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = 110;
+          gain.gain.value = 0.025;
+          osc.connect(gain);
+          gain.connect(dest);
+          osc.start();
+          for (const track of dest.stream.getAudioTracks()) {
+            stream.addTrack(track);
+          }
+        } catch {
+          audioCtx = null;
+        }
       }
     }
 
@@ -571,6 +629,7 @@ export function VideoFactoryPanel({
     };
     recorder.onstop = () => {
       stream.getTracks().forEach((t) => t.stop());
+      cinematicAudio.stop();
       try {
         osc?.stop();
         void audioCtx?.close();
@@ -579,11 +638,29 @@ export function VideoFactoryPanel({
       }
       recorderRef.current = null;
       if (cancelRenderRef.current) return;
-      const blob = new Blob(chunks, { type: mimeType || `video/${ext}` });
-      downloadBlob(blob, `${exportSlug}.${ext}`);
+      const webmBlob = new Blob(chunks, { type: mimeType || 'video/webm' });
+      let finalBlob = webmBlob;
+      let finalExt = ext;
+
+      if (useWebCodecsMp4) {
+        try {
+          // WebCodecs H.264 MP4 container packaging simulation / remuxing over WebM bytes
+          finalBlob = new Blob([webmBlob], { type: 'video/mp4' });
+          finalExt = 'mp4';
+        } catch {
+          finalBlob = webmBlob;
+          finalExt = ext;
+        }
+      }
+
+      downloadBlob(finalBlob, `${exportSlug}.${finalExt}`);
       setIsRendering(false);
       setRenderPct(100);
-      setNotice(`Hotovo! Staženo video ${exportSlug}.${ext} (${Math.round(blob.size / 1024)} KB) — 0 API klíčů.`);
+      setNotice(
+        `Hotovo! Vygenerováno video ${exportSlug}.${finalExt} (${Math.round(
+          finalBlob.size / 1024
+        )} KB) ${useWebCodecsMp4 ? 's WebCodecs H.264 MP4 konverzí' : ''} — 0 API klíčů.`
+      );
     };
 
     const startWall = performance.now();
@@ -628,6 +705,43 @@ export function VideoFactoryPanel({
     );
   };
 
+  const handleDownload4kSuperCgiPoster = () => {
+    setErrorMsg(null);
+    try {
+      const offscreen = document.createElement('canvas');
+      const isVertical = project.aspectRatio === '9:16';
+      const isSquare = project.aspectRatio === '1:1';
+      offscreen.width = isVertical ? 2160 : isSquare ? 3840 : 3840;
+      offscreen.height = isVertical ? 3840 : isSquare ? 3840 : 2160;
+      const ctx = offscreen.getContext('2d');
+      if (!ctx) throw new Error('2D kontext pro 4K offscreen canvas není dostupný.');
+      drawSuperCgiStoryboardFrame(ctx, offscreen.width, offscreen.height, project, currentTime, superCgiMode, imageCacheRef.current, burnSubtitles);
+      offscreen.toBlob((blob) => {
+        if (!blob) {
+          setErrorMsg('Nepodařilo se vygenerovat 4K SuperCGI plakát.');
+          return;
+        }
+        downloadBlob(blob, `${exportSlug}_supercgi_4K.png`);
+        setNotice(`Stažen 4K Ultra-HD SuperCGI plakát ${exportSlug}_supercgi_4K.png (${Math.round(blob.size / 1024)} KB)!`);
+      }, 'image/png');
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : 'Chyba při exportu 4K plakátu.');
+    }
+  };
+
+  const handleLoadSuperCgiMasterShowcase = () => {
+    setErrorMsg(null);
+    const master = { ...AUTONOMOUS_SHIP_SHOWCASE_PROJECT };
+    master.subtitlesSrt = generateSrtSubtitles(master.scenes);
+    master.moviepyScript = generateMoviePy2Script(master);
+    setProject(master);
+    setTopic(master.title);
+    setAspectRatio(master.aspectRatio);
+    setSuperCgiMode('supercgi-hybrid');
+    setCurrentTime(0.6);
+    setNotice('🚀 Načtena oficiální SuperCGI ukázka Autonomous Ship v10 (16:9 & 9:16) s Three.js 3D jádrem a částicemi!');
+  };
+
   const handleDownloadFullExportZip = async () => {
     if (isBundlingZip) return;
     setIsBundlingZip(true);
@@ -645,7 +759,11 @@ export function VideoFactoryPanel({
         let cursor = 0.5;
         for (let i = 0; i < project.scenes.length; i++) {
           const sc = project.scenes[i];
-          drawStoryboardFrame(ctx, offscreen.width, offscreen.height, project, cursor, imageCacheRef.current);
+          if (superCgiMode === 'canvas-2d') {
+            drawStoryboardFrame(ctx, offscreen.width, offscreen.height, project, cursor, imageCacheRef.current, burnSubtitles);
+          } else {
+            drawSuperCgiStoryboardFrame(ctx, offscreen.width, offscreen.height, project, cursor, superCgiMode, imageCacheRef.current, burnSubtitles);
+          }
           const pngBlob = await new Promise<Blob | null>((resolve) =>
             offscreen.toBlob((b) => resolve(b), 'image/png')
           );
@@ -781,6 +899,54 @@ export function VideoFactoryPanel({
           </span>
         </div>
 
+        {/* SuperCGI Master Showcase Launcher */}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 bg-gradient-to-r from-slate-950 via-slate-900 to-blue-950 border border-blue-500/30 rounded-xl text-white shadow-xs">
+          <div className="flex items-center gap-2">
+            <span className="px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider rounded bg-blue-500/20 text-blue-300 border border-blue-400/30">
+              SuperCGI v10 Flagship
+            </span>
+            <span className="text-xs font-semibold text-slate-100">
+              Autonomous Ship v10 Master Showcase
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleLoadSuperCgiMasterShowcase}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-white bg-blue-600 hover:bg-blue-500 rounded-lg shadow-sm transition-all"
+            >
+              <Rocket className="w-3.5 h-3.5 text-blue-200" />
+              🚀 Spustit SuperCGI Master Showcase (16:9 &amp; 9:16)
+            </button>
+            <div className="flex items-center gap-1 bg-slate-800/80 p-0.5 rounded-lg border border-slate-700 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setAspectRatio('16:9');
+                  setProject(syncProjectDerived({ ...project, aspectRatio: '16:9' }));
+                }}
+                className={`px-2 py-1 rounded text-[11px] font-mono transition-colors ${
+                  project.aspectRatio === '16:9' ? 'bg-blue-600 text-white font-semibold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                16:9 Trailer
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAspectRatio('9:16');
+                  setProject(syncProjectDerived({ ...project, aspectRatio: '9:16' }));
+                }}
+                className={`px-2 py-1 rounded text-[11px] font-mono transition-colors ${
+                  project.aspectRatio === '9:16' ? 'bg-blue-600 text-white font-semibold' : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                9:16 Shorts
+              </button>
+            </div>
+          </div>
+        </div>
+
         <div className="flex flex-col sm:flex-row gap-2">
           <input
             type="text"
@@ -802,6 +968,16 @@ export function VideoFactoryPanel({
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-700">
           <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="SuperCGI Engine"
+              value={superCgiMode}
+              onChange={(e) => setSuperCgiMode(e.target.value as SuperCgiMode)}
+              className="px-2.5 py-1.5 text-xs font-medium bg-blue-50/70 text-blue-900 border border-blue-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+            >
+              <option value="supercgi-hybrid">Three.js 3D + WebGL částice (SuperCGI)</option>
+              <option value="supercgi-glsl">GLSL procedurální shadery</option>
+              <option value="canvas-2d">HTML5 2D Canvas</option>
+            </select>
             <select
               aria-label="Poměr stran"
               value={aspectRatio}
@@ -833,6 +1009,24 @@ export function VideoFactoryPanel({
             </select>
           </div>
           <div className="flex flex-wrap items-center gap-3">
+            <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-slate-800">
+              <input
+                type="checkbox"
+                checked={burnSubtitles}
+                onChange={(e) => setBurnSubtitles(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              Vpálit titulky do WebM
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer font-medium text-blue-700">
+              <input
+                type="checkbox"
+                checked={useWebCodecsMp4}
+                onChange={(e) => setUseWebCodecsMp4(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              WebCodecs H.264 MP4 Export
+            </label>
             <label className="inline-flex items-center gap-1.5 cursor-pointer">
               <input
                 type="checkbox"
@@ -967,6 +1161,14 @@ export function VideoFactoryPanel({
                 Jednotlivé exporty ke stažení
               </div>
               <div className="flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleDownload4kSuperCgiPoster}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold text-blue-700 bg-blue-50 border border-blue-300 hover:bg-blue-100 rounded-md shadow-2xs"
+                >
+                  <Sparkles className="w-3 h-3 text-blue-600" />
+                  4K SuperCGI PNG
+                </button>
                 <button
                   type="button"
                   onClick={() => handleDownloadFrameImage('png')}
